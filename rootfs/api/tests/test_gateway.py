@@ -570,6 +570,88 @@ class RouteTest(BaseGatewayTest):
         )
         self.assertEqual(response.status_code, 400)
 
+    def test_route_parent_refs_limit(self):
+        # K8s Gateway API limits spec.parentRefs to 32 items.
+        # parentRefs should only reference listeners whose hostname belongs
+        # to the route itself (or wildcard listeners without hostname),
+        # not every listener of the bound gateway.
+        app_id = self.create_app()
+        self.change_certs_auto(app_id, True)
+        ptype, port, route_name = self.create_route(app_id)
+        # the only domain matching the route ptype
+        response = self.client.post(
+            '/v2/apps/{}/domains'.format(app_id),
+            {'domain': 'route-domain.example.com', 'ptype': ptype}
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        # 34 domains belonging to other ptypes
+        for index in range(34):
+            response = self.client.post(
+                '/v2/apps/{}/domains'.format(app_id),
+                {'domain': 'other{}.example.com'.format(index), 'ptype': 'other-{}'.format(index)}
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+        gateway_name = 'bing-gateway'
+        self.create_gateway(app_id, gateway_name, port, "HTTP")
+        response = self.client.patch(
+            '/v2/apps/{}/routes/{}/attach/'.format(app_id, route_name),
+            {"gateway": gateway_name, "port": port}
+        )
+        self.assertEqual(response.status_code, 204)
+
+        app = App.objects.get(id=app_id)
+        data = app.scheduler().httproute.get(app_id, route_name).json()
+        parent_refs = data["spec"]["parentRefs"]
+        # only the wildcard listener and the listener bound to the route
+        # hostname should end up in parentRefs
+        self.assertEqual(len(parent_refs), 2, parent_refs)
+        gateway_data = app.scheduler().gateways.get(app_id, gateway_name).json()
+        route_listeners = [
+            item for item in gateway_data["spec"]["listeners"]
+            if item["port"] == port and item.get("hostname") == 'route-domain.example.com'
+        ]
+        self.assertEqual(len(route_listeners), 1, gateway_data["spec"]["listeners"])
+        section_names = {item["sectionName"] for item in parent_refs}
+        self.assertEqual(section_names, {'tcp-5000-0', route_listeners[0]["name"]})
+
+    def test_route_parent_refs_catch_all(self):
+        # a route with no hostname (catch-all) must keep referencing every
+        # listener of the bound gateway, including HTTPS listeners which
+        # always carry a hostname (there is no wildcard HTTPS listener)
+        app_id = self.create_app()
+        self.change_certs_auto(app_id, True)
+        # domains belong to other ptypes, the route itself stays catch-all
+        for index in range(3):
+            response = self.client.post(
+                '/v2/apps/{}/domains'.format(app_id),
+                {'domain': 'domain{}.example.com'.format(index), 'ptype': 'other-{}'.format(index)}
+            )
+            self.assertEqual(response.status_code, 201, response.data)
+        gateway_name = 'bing-gateway'
+        self.create_gateway(app_id, gateway_name, 443, "HTTPS")
+        ptype, port, route_name = self.create_route(app_id, route_name="catch-all")
+        self.client.patch(
+            '/v2/apps/{}/routes/{}/attach/'.format(app_id, route_name),
+            {"gateway": gateway_name, "port": 443}
+        )
+        # change_default_tls attaches the app gateway 443 listener as well,
+        # detach it to keep the assertion focused on the single gateway
+        app = App.objects.get(id=app_id)
+        route = Route.objects.get(app__id=app_id, name=route_name)
+        route.detach(app_id, 443)
+        route.parent_refs = [{"name": gateway_name, "port": 443}]
+        route.save()
+        route.refresh_to_k8s()
+
+        data = app.scheduler().httproute.get(app_id, route_name).json()
+        parent_refs = data["spec"]["parentRefs"]
+        gateway_data = app.scheduler().gateways.get(app_id, gateway_name).json()
+        https_listeners = [
+            item for item in gateway_data["spec"]["listeners"] if item["port"] == 443]
+        self.assertEqual(len(parent_refs), len(https_listeners), parent_refs)
+        section_names = {item["sectionName"] for item in parent_refs}
+        self.assertEqual(section_names, {item["name"] for item in https_listeners})
+
     def test_app_settings_change_routable(self):
         _, app_id, _, _, _, route_name = self.test_route_attach()
         # Set routable to false

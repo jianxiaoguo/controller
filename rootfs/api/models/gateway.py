@@ -251,7 +251,12 @@ class Route(AuditedModel):
         if self.routable:
             parent_refs, http_parent_refs = self._get_all_parent_refs()
             tls = self.app.tls_set.latest()
-            if tls.https_enforced and self.kind == "HTTPRoute":
+            # https 强制跳转仅在 route 存在可用的 TLS 域名时才创建:
+            # tls_force_hostnames 为空(该 ptype 下没有绑证书/证书域名)时,
+            # redirect httproute 的 spec.hostnames 也会为空, 会退化为对全部
+            # 域名生效的 catch-all 重定向, 挤占 443 端口之外的其他流量。
+            # 此时走 elif 分支: 删除残留的 redirect route 并正常挂载 80 端口。
+            if tls.https_enforced and self.kind == "HTTPRoute" and self.tls_force_hostnames:
                 self._https_enforced_to_k8s(http_parent_refs)
             elif self.kind == "HTTPRoute":
                 parent_refs.extend(http_parent_refs)
@@ -383,18 +388,40 @@ class Route(AuditedModel):
                 f'Kubernetes {self.kind.lower()} could not be created') from e
 
     def _get_all_parent_refs(self):
+        """计算 route 最终下发到 K8s 的 parentRefs 列表。
+
+        逻辑说明(修复 parentRefs 超出 K8s 32 条上限的问题):
+        gateway 会为应用的每个域名生成一个带 hostname 的 listener(HTTP 端口
+        额外生成一个不带 hostname 的通配 listener, HTTPS 端口没有通配)。
+        旧逻辑只按端口/协议匹配, 会把该端口下全部域名的 listener 都塞进
+        parentRefs, 其中与本 route 无关的域名既不产生任何路由(无用的 ref),
+        又会随域名数量线性膨胀, 最终触发 K8s CRD 校验:
+        "spec.parentRefs: Too many: 35: must have at most 32 items"。
+
+        过滤规则(与 v1.13.1 行为对齐, 并保留 catch-all 兼容):
+        1. hostname 为空的通配 listener -- 始终保留, 承接所有 Host 请求;
+        2. route 自身 hostnames 为空(catch-all route) -- 保留该端口全部
+           listener。因为 HTTPS listener 必带 hostname, 若按域名过滤会导致
+           catch-all route 从 443 端口全部断流(旧行为等价保留);
+        3. listener hostname 属于本 route 的域名 -- 保留, 这是真正生效的路由。
+        其余(域名属于其他 route/ptype 的 listener)全部丢弃。
+        """
         gateways = {}
         for gateway in self.app.gateway_set.filter(
                 name__in=[item["name"] for item in self.parent_refs]):
             gateways[gateway.name] = gateway
-        parent_refs, http_parent_refs = [], []
+        hostnames, parent_refs, http_parent_refs = self.hostnames, [], []
         for item in self.parent_refs:
             gateway_name, port = item["name"], item["port"]
             if gateway_name not in gateways:
                 continue
             gateway = gateways[gateway_name]
             for listener in gateway.listeners:
-                if listener["port"] == port and listener["protocol"] in self.protocols:
+                hostname = listener.get('hostname', None)
+                # 参照 docstring 中的三条过滤规则:
+                # 通配 listener / catch-all route / hostname 命中本 route 域名
+                if listener["port"] == port and listener["protocol"] in self.protocols and (
+                        hostname is None or not hostnames or hostname in hostnames):
                     parent_ref = {
                         "group": "gateway.networking.k8s.io",
                         "kind": "Gateway",
