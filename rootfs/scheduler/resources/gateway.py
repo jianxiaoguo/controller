@@ -172,7 +172,7 @@ class GRPCRoute(Route):
 
 
 class TLSRoute(Route):
-    kind = "GRPCRoute"
+    kind = "TLSRoute"
     api_version = 'gateway.networking.k8s.io/v1alpha2'
 
     def manifest(self, namespace, name, **kwargs):
