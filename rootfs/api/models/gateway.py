@@ -6,7 +6,7 @@ from django.contrib.auth import get_user_model
 from django.db.models import Q
 
 from api.exceptions import ServiceUnavailable
-from scheduler import KubeException
+from scheduler import KubeException, KubeHTTPException
 
 from .base import AuditedModel, DEFAULT_HTTP_PORT, DEFAULT_HTTPS_PORT, PTYPE_MAX_LENGTH
 
@@ -15,6 +15,38 @@ logger = logging.getLogger(__name__)
 
 TLS_PROTOCOLS = ("HTTPS", "TLS")
 HOSTNAME_PROTOCOLS = TLS_PROTOCOLS + ("HTTP", )
+
+
+def put_resource(resource, namespace, name, manifest, retries=3):
+    """向 K8s 下发资源: 存在则 PATCH, 不存在则 CREATE, 并处理乐观锁 409。
+
+    K8s 的 PATCH 基于 resourceVersion 乐观锁, GET 与 PATCH 之间对象可能被
+    并发修改(例如 Istio 会持续回写 Gateway status 导致 resourceVersion 变化),
+    此时 PATCH 返回 409 Conflict。旧实现把 get 的任何异常都当作"对象不存在"
+    落入 create 分支, 409 也会走 create 且 manifest 中残留 GET 读到的
+    resourceVersion, 触发 K8s 500:
+    "resourceVersion should not be set on objects to be created"。
+
+    这里改为: 仅 404 时走 create(create 前剔除 version), 409 时重新 GET
+    最新 resourceVersion 后重试; 重试耗尽仍冲突则原样抛出, 由调用方
+    转换为对用户的错误提示。
+    """
+    create_manifest = {key: value for key, value in manifest.items() if key != "version"}
+    for attempt in range(1, retries + 1):
+        try:
+            data = resource.get(namespace, name).json()
+        except KubeHTTPException as e:
+            if e.response.status_code != 404:
+                raise
+            resource.create(namespace, name, **create_manifest)
+            return
+        manifest["version"] = data["metadata"]["resourceVersion"]
+        try:
+            resource.patch(namespace, name, **manifest)
+            return
+        except KubeHTTPException as e:
+            if e.response.status_code != 409 or attempt == retries:
+                raise
 
 
 class Gateway(AuditedModel):
@@ -95,20 +127,14 @@ class Gateway(AuditedModel):
         if self.app.tls_set.latest().certs_auto_enabled:
             kwargs["annotations"] = {"cert-manager.io/issuer": self.app.id}
         try:
-            try:
-                data = self.scheduler().gateways.get(self.app.id, self.name).json()
-                if len(kwargs["listeners"]) > 0:
-                    kwargs["version"] = data["metadata"]["resourceVersion"]
-                    self.scheduler().gateways.patch(self.app.id, self.name, **kwargs)
-                else:
-                    logger.debug("delete k8s resource when listeners are empty")
-                    self.scheduler().gateways.delete(
-                        self.app.id, self.name, ignore_exception=True)
-            except KubeException:
-                if len(kwargs["listeners"]) > 0:
-                    self.scheduler().gateways.create(self.app.id, self.name, **kwargs)
-                else:
-                    logger.debug("skip creating k8s resource when listeners are empty")
+            if len(kwargs["listeners"]) > 0:
+                # 409 冲突(例如 Istio 并发回写 gateway status)时重试,
+                # 避免误走 create 分支并携带残留 resourceVersion 触发 500
+                put_resource(self.scheduler().gateways, self.app.id, self.name, kwargs)
+            else:
+                logger.debug("delete k8s resource when listeners are empty")
+                self.scheduler().gateways.delete(
+                    self.app.id, self.name, ignore_exception=True)
         except KubeException as e:
             raise ServiceUnavailable('Kubernetes gateway could not be created') from e
 
@@ -207,6 +233,12 @@ class Route(AuditedModel):
         return [domain.domain for domain in domains]
 
     @property
+    def http_forward_hostnames(self):
+        # domains without a certificate, only reachable over plain HTTP
+        force_hostnames = set(self.tls_force_hostnames)
+        return [hostname for hostname in self.hostnames if hostname not in force_hostnames]
+
+    @property
     def default_rules(self):
         service = get_object_or_404(self.app.service_set, ptype=self.ptype)
         backend_refs = []
@@ -251,22 +283,33 @@ class Route(AuditedModel):
         if self.routable:
             parent_refs, http_parent_refs = self._get_all_parent_refs()
             tls = self.app.tls_set.latest()
-            # https 强制跳转仅在 route 存在可用的 TLS 域名时才创建:
-            # tls_force_hostnames 为空(该 ptype 下没有绑证书/证书域名)时,
-            # redirect httproute 的 spec.hostnames 也会为空, 会退化为对全部
-            # 域名生效的 catch-all 重定向, 挤占 443 端口之外的其他流量。
-            # 此时走 elif 分支: 删除残留的 redirect route 并正常挂载 80 端口。
-            if tls.https_enforced and self.kind == "HTTPRoute" and self.tls_force_hostnames:
+            if self.kind == "HTTPRoute" and tls.https_enforced:
+                # split HTTP(80) traffic by hostname: domains with
+                # certificates get redirected to HTTPS while domains
+                # without certificates keep being served over HTTP.
+                # routes with empty hostnames/parent refs are removed
+                # inside _refresh_http_route_to_k8s instead of being
+                # created as catch-all redirects.
                 self._https_enforced_to_k8s(http_parent_refs)
+                # forward route 只服务无证书域名, 而无证书域名没有具名
+                # 80 listener(不参与 gateway listener 生成), 需按 forward
+                # 自身的 hostnames 过滤 refs(实际只保留通配 listener)。
+                # 若沿用主 route 的 http refs, 会携带 redirect 域名的具名
+                # listener ref, 全部成为 NoMatchingListenerHostname 噪音
+                # 并造成无效 refs 膨胀。
+                _, forward_http_refs = self._get_all_parent_refs(self.http_forward_hostnames)
+                self._http_forward_to_k8s(forward_http_refs)
             elif self.kind == "HTTPRoute":
                 parent_refs.extend(http_parent_refs)
                 self.scheduler().httproute.delete(self.app.id, self._https_redirect_name)
+                self.scheduler().httproute.delete(self.app.id, self._http_forward_name)
             else:
                 parent_refs.extend(http_parent_refs)
             self._refresh_to_k8s(self.rules, parent_refs)
         else:
             self.scheduler().httproute.delete(self.app.id, self.name)
             self.scheduler().httproute.delete(self.app.id, self._https_redirect_name)
+            self.scheduler().httproute.delete(self.app.id, self._http_forward_name)
 
     def change_default_tls(self):
         if self.app.id != self.name:
@@ -315,11 +358,18 @@ class Route(AuditedModel):
                 'Kubernetes {} cannot be deleted: {}'.format(self.kind.lower(), self.name),
                 level=logging.ERROR,
             )
+        # remove the derived HTTPRoute resources so they do not linger in kubernetes
+        self.scheduler().httproute.delete(self.app.id, self._https_redirect_name)
+        self.scheduler().httproute.delete(self.app.id, self._http_forward_name)
         return super().delete(*args, **kwargs)
 
     @property
     def _https_redirect_name(self):
         return f"{self.name}-https-redirect"
+
+    @property
+    def _http_forward_name(self):
+        return f"{self.name}-http-forward"
 
     def _check_parent(self, gateway_name, port):
         try:
@@ -350,44 +400,45 @@ class Route(AuditedModel):
         }
         try:
             k8s_route = getattr(self.scheduler(), self.kind.lower())
-            try:
-                data = k8s_route.get(self.app.id, self.name).json()
-                manifest.update({"version": data["metadata"]["resourceVersion"]})
-                k8s_route.patch(self.app.id, self.name, **manifest)
-            except KubeException:
-                k8s_route.create(self.app.id, self.name, **manifest)
+            put_resource(k8s_route, self.app.id, self.name, manifest)
         except KubeException as e:
             raise ServiceUnavailable(
                 f'Kubernetes {self.kind.lower()} could not be created') from e
 
     def _https_enforced_to_k8s(self, parent_refs):
+        rules = [{
+            "filters": [{
+                "type": "RequestRedirect",
+                "requestRedirect": {
+                    "port": DEFAULT_HTTPS_PORT, "scheme": "https", "statusCode": 301
+                }
+            }]
+        }]
+        self._refresh_http_route_to_k8s(
+            self._https_redirect_name, rules, self.tls_force_hostnames, parent_refs)
+
+    def _http_forward_to_k8s(self, parent_refs):
+        self._refresh_http_route_to_k8s(
+            self._http_forward_name, self.rules, self.http_forward_hostnames, parent_refs)
+
+    def _refresh_http_route_to_k8s(self, name, rules, hostnames, parent_refs):
+        # a route without hostnames or parent refs would match every hostname
+        # on the listener, so it has to be removed instead of created
+        if len(hostnames) == 0 or len(parent_refs) == 0:
+            self.scheduler().httproute.delete(self.app.id, name)
+            return
         manifest = {
-            "rules": [{
-                "filters": [{
-                    "type": "RequestRedirect",
-                    "requestRedirect": {
-                        "port": DEFAULT_HTTPS_PORT, "scheme": "https", "statusCode": 301
-                    }
-                }]
-            }],
-            "hostnames": self.tls_force_hostnames,
+            "rules": rules,
+            "hostnames": hostnames,
             "parent_refs": parent_refs,
         }
         try:
-            try:
-                data = self.scheduler().httproute.get(
-                    self.app.id, self._https_redirect_name).json()
-                manifest.update({"version": data["metadata"]["resourceVersion"]})
-                self.scheduler().httproute.patch(
-                    self.app.id, self._https_redirect_name, **manifest)
-            except KubeException:
-                self.scheduler().httproute.create(
-                    self.app.id, self._https_redirect_name, **manifest)
+            put_resource(self.scheduler().httproute, self.app.id, name, manifest)
         except KubeException as e:
             raise ServiceUnavailable(
-                f'Kubernetes {self.kind.lower()} could not be created') from e
+                f'Kubernetes httproute {name} could not be created') from e
 
-    def _get_all_parent_refs(self):
+    def _get_all_parent_refs(self, hostnames=None):
         """计算 route 最终下发到 K8s 的 parentRefs 列表。
 
         逻辑说明(修复 parentRefs 超出 K8s 32 条上限的问题):
@@ -405,12 +456,17 @@ class Route(AuditedModel):
            catch-all route 从 443 端口全部断流(旧行为等价保留);
         3. listener hostname 属于本 route 的域名 -- 保留, 这是真正生效的路由。
         其余(域名属于其他 route/ptype 的 listener)全部丢弃。
+
+        hostnames 参数用于按指定域名集合过滤, 默认取 route 自身的域名
+        (https_enforced 的 http-forward route 按无证书域名过滤)。
         """
         gateways = {}
         for gateway in self.app.gateway_set.filter(
                 name__in=[item["name"] for item in self.parent_refs]):
             gateways[gateway.name] = gateway
-        hostnames, parent_refs, http_parent_refs = self.hostnames, [], []
+        if hostnames is None:
+            hostnames = self.hostnames
+        parent_refs, http_parent_refs = [], []
         for item in self.parent_refs:
             gateway_name, port = item["name"], item["port"]
             if gateway_name not in gateways:

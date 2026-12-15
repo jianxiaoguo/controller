@@ -2,17 +2,20 @@ import os
 import json
 import string
 import random
+from unittest import mock
+
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 
 from api.models.app import App
 from api.models.base import PTYPE_WEB
 from api.models.build import Build
-from api.models.gateway import Route
+from api.models.gateway import Route, put_resource
 from api.models.release import Release
 from api.utils import validate_json
 from api.tests import TEST_ROOT, DryccTransactionTestCase
 from api.serializers.schemas.rules import SCHEMA as RULES_SCHEMA
+from scheduler import KubeHTTPException
 
 User = get_user_model()
 
@@ -71,7 +74,7 @@ class BaseGatewayTest(DryccTransactionTestCase):
         )
         self.assertEqual(response.status_code, 201)
 
-    def create_tls_domain(self, app_id):
+    def create_tls_domain(self, app_id, ptype=PTYPE_WEB):
         cert_url = f'/v2/apps/{app_id}/certs'
         secret_name = ''.join(random.choice(string.ascii_lowercase) for _ in range(23))
         domain = 'autotest.example.com'
@@ -93,7 +96,7 @@ class BaseGatewayTest(DryccTransactionTestCase):
 
         response = self.client.post(
             '/v2/apps/{}/domains'.format(app_id),
-            {'domain': domain, 'ptype': PTYPE_WEB}
+            {'domain': domain, 'ptype': ptype}
         )
         self.assertEqual(response.status_code, 201)
         response = self.client.post(
@@ -102,6 +105,60 @@ class BaseGatewayTest(DryccTransactionTestCase):
         )
         self.assertEqual(response.status_code, 201)
         return domain, secret_name
+
+
+class PutResourceTest(BaseGatewayTest):
+    """put_resource 下发 helper 的乐观锁冲突(409)与 404 行为测试。"""
+
+    @staticmethod
+    def _kube_exception(status_code):
+        response = mock.MagicMock()
+        response.status_code = status_code
+        response.json.return_value = {}
+        return KubeHTTPException(response, "test")
+
+    def _resource(self, resource_version="1", get_error=None, patch_errors=None):
+        resource = mock.MagicMock()
+        if get_error is not None:
+            resource.get.side_effect = get_error
+        else:
+            response = mock.MagicMock()
+            response.json.return_value = {"metadata": {"resourceVersion": resource_version}}
+            resource.get.return_value = response
+        if patch_errors is not None:
+            resource.patch.side_effect = patch_errors
+        return resource
+
+    def test_conflict_is_retried(self):
+        # PATCH 遇 409 应重新 GET 后重试, 而不是误走 create 分支
+        resource = self._resource(patch_errors=[self._kube_exception(409), None])
+        put_resource(resource, "ns", "name", {"rules": []})
+        self.assertEqual(resource.patch.call_count, 2)
+        resource.create.assert_not_called()
+
+    def test_create_on_404_strips_version(self):
+        # 对象不存在时走 create, 且 create 不得携带 resourceVersion
+        resource = self._resource(get_error=self._kube_exception(404))
+        manifest = {"rules": [], "version": "stale"}
+        put_resource(resource, "ns", "name", manifest)
+        resource.create.assert_called_once()
+        _, kwargs = resource.create.call_args
+        self.assertNotIn("version", kwargs)
+
+    def test_conflict_exhausted_raises(self):
+        # 连续 409 重试耗尽后应原样抛出, 而不是吞掉或走 create
+        resource = self._resource(patch_errors=self._kube_exception(409))
+        with self.assertRaises(KubeHTTPException):
+            put_resource(resource, "ns", "name", {"rules": []})
+        self.assertEqual(resource.patch.call_count, 3)
+        resource.create.assert_not_called()
+
+    def test_get_error_is_propagated(self):
+        # 非 404 的 GET 错误不应被当成"对象不存在"走 create
+        resource = self._resource(get_error=self._kube_exception(503))
+        with self.assertRaises(KubeHTTPException):
+            put_resource(resource, "ns", "name", {"rules": []})
+        resource.create.assert_not_called()
 
 
 class GatewayTest(BaseGatewayTest):
@@ -742,6 +799,68 @@ class RouteTest(BaseGatewayTest):
             content_type="application/json",
         )
         self.assertEqual(response.status_code, 400)
+
+    def test_route_https_enforced_split(self):
+        # https_enforced 开启后 80 端口按域名分流: 带证书域名 301 到
+        # https(redirect route), 无证书域名继续走 HTTP(forward route)。
+        # forward 的 parentRefs 需按自身 hostnames 过滤, 无证书域名没有
+        # 具名 80 listener, 只应引用通配 listener(tcp-80-0)。
+        app_id = self.create_app()
+        ptype, _, route_name = self.create_route(app_id, route_name="split-route")
+        cert_domain, _ = self.create_tls_domain(app_id, ptype=ptype)
+        plain_domain = 'plain.example.com'
+        response = self.client.post(
+            '/v2/apps/{}/domains'.format(app_id),
+            {'domain': plain_domain, 'ptype': ptype}
+        )
+        self.assertEqual(response.status_code, 201, response.data)
+        gateway_name = 'split-gateway'
+        self.create_gateway(app_id, gateway_name, 80, "HTTP")
+        self.create_gateway(app_id, gateway_name, 443, "HTTPS")
+        for port in (80, 443):
+            response = self.client.patch(
+                '/v2/apps/{}/routes/{}/attach/'.format(app_id, route_name),
+                {"gateway": gateway_name, "port": port}
+            )
+            self.assertEqual(response.status_code, 204, response.data)
+
+        app = App.objects.get(id=app_id)
+        # 开启 https_enforced, 触发全部 route 重新下发
+        response = self.client.post(f'/v2/apps/{app_id}/tls', {'https_enforced': True})
+        self.assertEqual(response.status_code, 201, response.data)
+
+        # 主 route: 只保留 443 的带证书域名 listener
+        data = app.scheduler().httproute.get(app_id, route_name).json()
+        self.assertEqual(
+            [item["sectionName"] for item in data["spec"]["parentRefs"]],
+            ["mix-443-1"], data["spec"]["parentRefs"])
+
+        # redirect route: hostnames 只含带证书域名, refs = 具名 + 通配
+        redirect_name = f'{route_name}-https-redirect'
+        data = app.scheduler().httproute.get(app_id, redirect_name).json()
+        self.assertEqual(data["spec"]["hostnames"], [cert_domain], data["spec"])
+        self.assertEqual(
+            {item["sectionName"] for item in data["spec"]["parentRefs"]},
+            {"tcp-80-1", "tcp-80-0"}, data["spec"]["parentRefs"])
+
+        # forward route: hostnames 只含无证书域名, refs 只挂 80 通配 listener
+        forward_name = f'{route_name}-http-forward'
+        data = app.scheduler().httproute.get(app_id, forward_name).json()
+        self.assertEqual(data["spec"]["hostnames"], [plain_domain], data["spec"])
+        self.assertEqual(
+            [item["sectionName"] for item in data["spec"]["parentRefs"]],
+            ["tcp-80-0"], data["spec"]["parentRefs"])
+
+        # 关闭 https_enforced: redirect/forward 删除, 主 route 恢复挂 80
+        response = self.client.post(f'/v2/apps/{app_id}/tls', {'https_enforced': False})
+        self.assertEqual(response.status_code, 201, response.data)
+        for name in (redirect_name, forward_name):
+            response = app.scheduler().httproute.get(app_id, name, ignore_exception=True)
+            self.assertEqual(response.status_code, 404, name)
+        data = app.scheduler().httproute.get(app_id, route_name).json()
+        self.assertEqual(
+            {item["sectionName"] for item in data["spec"]["parentRefs"]},
+            {"tcp-80-1", "tcp-80-0", "mix-443-1"}, data["spec"]["parentRefs"])
 
     def test_change_tls(self):
         app_id = self.create_app_with_domain_and_deploy()
